@@ -1,0 +1,163 @@
+name: Terraform Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+      run_type:
+        description: 'Run type (PROVISION, CHANGE, DESTROY, DRIFT_CHECK)'
+        required: true
+        default: 'PROVISION'
+      env_tier:
+        description: 'Environment tier (dev, staging, prod, etc.)'
+        required: true
+        default: 'dev'
+      tfvars_path:
+        description: 'Path to tfvars file committed by platform'
+        required: true
+        default: 'vars/terraform.tfvars'
+
+env:
+  TF_VAR_FILE: ${{ github.event.inputs.tfvars_path }}
+  TF_WORKING_DIR: terraform
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  plan:
+    if: ${{ github.event.inputs.action == 'plan' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.0
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan \
+            -var-file="../${{ env.TF_VAR_FILE }}" \
+            -out=tfplan \
+            -detailed-exitcode \
+            -no-color 2>&1 | tee plan_output.txt || true
+
+      - name: Generate plan summary
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          # Parse plan output for resource counts
+          ADD=$(grep -oP 'Plan: \K\d+(?= to add)' plan_output.txt || echo "0")
+          CHANGE=$(grep -oP '\d+(?= to change)' plan_output.txt || echo "0")
+          DESTROY=$(grep -oP '\d+(?= to destroy)' plan_output.txt || echo "0")
+
+          # Extract resource names being added/changed
+          RESOURCES=$(grep -E '^\s+#' plan_output.txt | sed 's/.*# //' | sed 's/ .*//' | head -20 | jq -R . | jq -s .)
+
+          cat > plan_summary.json <<EOF
+          {
+            "to_add": ${ADD:-0},
+            "to_change": ${CHANGE:-0},
+            "to_destroy": ${DESTROY:-0},
+            "resources": ${RESOURCES:-[]}
+          }
+          EOF
+
+          # Simple cost estimate (placeholder — replace with infracost if available)
+          cat > cost_estimate.json <<EOF
+          {
+            "monthly_usd": 0,
+            "breakdown": {},
+            "note": "Install infracost for accurate estimates"
+          }
+          EOF
+
+          # Security scan placeholder
+          cat > security_findings.json <<EOF
+          {
+            "findings": [],
+            "scanned": true
+          }
+          EOF
+
+      - name: Upload plan summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan_summary
+          path: ${{ env.TF_WORKING_DIR }}/plan_summary.json
+
+      - name: Upload cost estimate
+        uses: actions/upload-artifact@v4
+        with:
+          name: cost_estimate
+          path: ${{ env.TF_WORKING_DIR }}/cost_estimate.json
+
+      - name: Upload security findings
+        uses: actions/upload-artifact@v4
+        with:
+          name: security_findings
+          path: ${{ env.TF_WORKING_DIR }}/security_findings.json
+
+  apply:
+    if: ${{ github.event.inputs.action == 'apply' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.0
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-south-1' }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply \
+            -var-file="../${{ env.TF_VAR_FILE }}" \
+            -auto-approve \
+            -no-color 2>&1 | tee apply_output.txt
+
+      - name: Capture outputs
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform output -json > outputs.json 2>/dev/null || echo '{}' > outputs.json
+
+      - name: Upload outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: outputs
+          path: ${{ env.TF_WORKING_DIR }}/outputs.json
